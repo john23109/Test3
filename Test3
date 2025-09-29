@@ -1,0 +1,199 @@
+-- Diesel & Steel — Coin AutoFarm LocalScript
+-- Place in StarterPlayer > StarterPlayerScripts (only for private/testing or where you have permission)
+-- Use at your own risk. Automating multiplayer games can violate ToS.
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+
+local player = Players.LocalPlayer
+local char = player.Character or player.CharacterAdded:Wait()
+local hrp = char:WaitForChild("HumanoidRootPart")
+local humanoid = char:WaitForChild("Humanoid")
+
+-- SETTINGS
+local ENABLE_KEY = Enum.KeyCode.P         -- press to toggle autofarm
+local COIN_NAMES = {"Coin", "Money", "Cash"} -- common possible part names; add game's actual coin name(s)
+local SEARCH_INTERVAL = 0.6               -- how often (s) to scan for coins
+local MOVE_SPEED = 60                     -- studs/sec when moving to coin (higher = faster)
+local REACH_PADDING = 2                   -- how close to get (studs) before considering coin "reached"
+local MAX_TRIES_PER_COIN = 3              -- attempts before skipping a coin
+local TELEPORT_INSTEAD_OF_WALK = false    -- if true, script will instantly set HRP.CFrame to coin (more likely detectable)
+local AVOID_TIME_AFTER_COLLECTION = 0.2    -- small wait after collecting to let server register
+
+-- internals
+local enabled = false
+local lastSearch = 0
+local visited = {}  -- track coin instance -> fail count
+
+-- utility: is this part a coin candidate?
+local function isCoin(part)
+    if not part or not part:IsA("BasePart") then return false end
+    local name = part.Name
+    for _,n in ipairs(COIN_NAMES) do
+        if name:lower():find(n:lower()) then
+            return true
+        end
+    end
+    -- sometimes coins are models with a PrimaryPart:
+    if part.Parent and part.Parent:IsA("Model") then
+        for _,n in ipairs(COIN_NAMES) do
+            if part.Parent.Name:lower():find(n:lower()) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+-- find candidate coins in workspace
+local function findCoins()
+    local results = {}
+    for _,obj in ipairs(workspace:GetDescendants()) do
+        if isCoin(obj) then
+            -- prefer the actual physical part (PrimaryPart if model)
+            local part = obj
+            if obj:IsA("Model") and obj.PrimaryPart then
+                part = obj.PrimaryPart
+            end
+            if part and part:IsA("BasePart") then
+                table.insert(results, part)
+            end
+        end
+    end
+    return results
+end
+
+-- distance helper
+local function dist(a, b)
+    return (a - b).Magnitude
+end
+
+-- smooth move to target position (cancels if disabled or player dies)
+local function moveToPosition(targetPos, timeout)
+    timeout = timeout or 6
+    if TELEPORT_INSTEAD_OF_WALK then
+        hrp.CFrame = CFrame.new(targetPos + Vector3.new(0, 3, 0))
+        return true
+    end
+
+    -- simple lerp movement using CFrame (client-side). This may be less reliable than Humanoid:MoveTo but more controllable.
+    local start = tick()
+    while tick() - start < timeout do
+        if not enabled then return false end
+        if not player.Character or not player.Character.Parent then return false end
+        local curPos = hrp.Position
+        local d = dist(curPos, targetPos)
+        if d <= REACH_PADDING then
+            return true
+        end
+        local direction = (targetPos - curPos).Unit
+        local step = math.min(MOVE_SPEED * RunService.Heartbeat:Wait(), d)
+        -- attempt to move: set Humanoid.WalkSpeed and use MoveTo as fallback
+        local success
+        -- attempt a safe set of position by small CFrame increment to avoid extreme teleport detection
+        local newCFrame = hrp.CFrame + direction * step
+        -- keep the Y a bit above ground to reduce getting stuck
+        newCFrame = CFrame.new(newCFrame.Position + Vector3.new(0, 0.5, 0), newCFrame.Position)
+        pcall(function() hrp.CFrame = newCFrame end)
+        -- yield to next frame
+    end
+    return false
+end
+
+-- try collect a single coin part
+local function tryCollect(coinPart)
+    if not coinPart or not coinPart.Parent then return false end
+    local targetPos = coinPart.Position
+    -- approach
+    local ok = moveToPosition(targetPos, 8)
+    if not ok then
+        visited[coinPart] = (visited[coinPart] or 0) + 1
+        return false
+    end
+    -- small wait to let collection trigger (server does final check)
+    wait(AVOID_TIME_AFTER_COLLECTION)
+    -- check if coin still exists or moved/faded
+    if not coinPart.Parent then
+        return true
+    end
+    -- coin still present — maybe collection requires touching a specific collider; try a tiny teleport onto it once more
+    if not TELEPORT_INSTEAD_OF_WALK then
+        local prevTeleport = TELEPORT_INSTEAD_OF_WALK
+        TELEPORT_INSTEAD_OF_WALK = true
+        pcall(function()
+            hrp.CFrame = CFrame.new(coinPart.Position + Vector3.new(0, 3, 0))
+        end)
+        TELEPORT_INSTEAD_OF_WALK = prevTeleport
+        wait(AVOID_TIME_AFTER_COLLECTION)
+    end
+    if not coinPart.Parent then
+        return true
+    end
+    visited[coinPart] = (visited[coinPart] or 0) + 1
+    return false
+end
+
+-- cleanup visited table to avoid memory bloat
+local function cleanupVisited()
+    for k, v in pairs(visited) do
+        if not k or not k.Parent or v >= MAX_TRIES_PER_COIN then
+            visited[k] = nil
+        end
+    end
+end
+
+-- main loop
+spawn(function()
+    while true do
+        RunService.Heartbeat:Wait()
+        if enabled and tick() - lastSearch >= SEARCH_INTERVAL then
+            lastSearch = tick()
+            cleanupVisited()
+            local coins = findCoins()
+            -- sort by distance
+            table.sort(coins, function(a, b)
+                return dist(hrp.Position, a.Position) < dist(hrp.Position, b.Position)
+            end)
+            for _,coin in ipairs(coins) do
+                if not enabled then break end
+                if visited[coin] and visited[coin] >= MAX_TRIES_PER_COIN then
+                    -- skip
+                else
+                    local ok = tryCollect(coin)
+                    if ok then
+                        -- successful, remove visited entry
+                        visited[coin] = nil
+                        wait(0.05)
+                    else
+                        -- try next coin
+                        -- small delay to reduce spam
+                        wait(0.12)
+                    end
+                end
+            end
+        end
+    end
+end)
+
+-- toggle with keypress
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed then return end
+    if input.KeyCode == ENABLE_KEY then
+        enabled = not enabled
+        if enabled then
+            print("[Autofarm] ENABLED")
+        else
+            print("[Autofarm] DISABLED")
+        end
+    end
+end)
+
+-- reset char references on respawn
+player.CharacterAdded:Connect(function(c)
+    char = c
+    hrp = c:WaitForChild("HumanoidRootPart")
+    humanoid = c:WaitForChild("Humanoid")
+end)
+
+print("Autofarm script loaded. Press " .. tostring(ENABLE_KEY) .. " to toggle.")
